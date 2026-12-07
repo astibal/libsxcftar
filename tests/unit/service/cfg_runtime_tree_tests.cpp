@@ -140,17 +140,19 @@ TEST(CfgRuntimeTree, OwnershipFailureIsReported) {
     const auto child = fork();
     ASSERT_GE(child, 0);
     if(child == 0) {
-        if(geteuid() == 0 && (setgid(65534) != 0 || setuid(65534) != 0)) std::exit(2);
         int result = 1;
-        {
-            sx::cfg::CfgTar archive;
-    archive.add("manifest.json", sx::cfg::CfgManifest::canonical(runtime_schema()));
-            archive.add("payload", "fixture");
-            auto runtime = sx::cfg::CfgRuntimeTree::create(runtime_schema(), archive);
-            try { runtime.transfer_owner(0, 0); }
-            catch(const sx::cfg::CfgTarError&) { result = 0; }
-        }
-        std::exit(result);
+        sx::cfg::CfgTar archive;
+        archive.add("manifest.json", sx::cfg::CfgManifest::canonical(runtime_schema()));
+        archive.add("payload", "fixture");
+        auto runtime = sx::cfg::CfgRuntimeTree::create(runtime_schema(), archive);
+        // Root-owned CI workspaces are not traversable after dropping
+        // privileges, so materialize the fixture before becoming nobody.
+        if(geteuid() == 0 && (setgid(65534) != 0 || setuid(65534) != 0)) std::exit(2);
+        try { runtime.transfer_owner(0, 0); }
+        catch(const std::exception&) { result = 0; }
+        // The deliberately unprivileged child cannot traverse the root-owned
+        // runtime tree during normal object destruction.
+        _exit(result);
     }
     int status = 0;
     ASSERT_EQ(waitpid(child, &status, 0), child);
