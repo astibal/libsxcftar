@@ -1,4 +1,5 @@
 #include "cfg_archive.hpp"
+#include "cfg_io.hpp"
 
 #include <nlohmann/json.hpp>
 #include <detail/crypto.hpp>
@@ -122,8 +123,14 @@ const std::string& CfgResource::legacy_path() const {
     return value_;
 }
 
-CfgArchive::CfgArchive(ArchiveSchema schema, Kind kind, std::string path, std::optional<CfgTar> archive)
-    : schema_(std::move(schema)), kind_(kind), path_(std::move(path)), archive_(std::move(archive)) {}
+CfgArchive::CfgArchive(ArchiveSchema schema, std::string path, std::optional<std::string> payload)
+    : schema_(std::move(schema)), kind_(payload ? Kind::cftar : Kind::legacy), path_(std::move(path)) {
+    if(payload) {
+        payload_ = std::move(*payload);
+        archive_ = CfgTar::read(payload_);
+        CfgManifest::validate(schema_, *archive_);
+    }
+}
 
 CfgArchive CfgArchive::open(ArchiveSchema schema, Paths paths) {
     schema.validate();
@@ -131,16 +138,14 @@ CfgArchive CfgArchive::open(ArchiveSchema schema, Paths paths) {
     // isolated test instances. It receives the same strict validation as the
     // default archive and never falls back to a legacy file.
     if(paths.explicit_archive) {
-        auto archive = CfgTar::read_file(*paths.explicit_archive);
-        CfgManifest::validate(schema, archive);
-        return CfgArchive(
-            std::move(schema), Kind::cftar, std::move(*paths.explicit_archive), std::move(archive));
+        auto bytes = CfgIo{}.read_regular_file(*paths.explicit_archive);
+        return CfgArchive(std::move(schema), std::move(*paths.explicit_archive), std::move(bytes));
     }
 
     // Command-line intent is authoritative and keeps config-check workflows
     // independent of the system-wide CfgTar.
     if (paths.explicit_config) {
-        return CfgArchive(std::move(schema), Kind::legacy, std::move(*paths.explicit_config), std::nullopt);
+        return CfgArchive(std::move(schema), std::move(*paths.explicit_config), std::nullopt);
     }
 
     // Existence, not successful parsing, controls migration. A present but bad
@@ -149,12 +154,11 @@ CfgArchive CfgArchive::open(ArchiveSchema schema, Paths paths) {
     if (path_exists(paths.archive)) {
         // Selection returns a ready-to-consume source. No caller can observe a
         // CfgTar Kind whose manifest or namespace has not passed validation.
-        auto archive = CfgTar::read_file(paths.archive);
-        CfgManifest::validate(schema, archive);
-        return CfgArchive(std::move(schema), Kind::cftar, std::move(paths.archive), std::move(archive));
+        auto bytes = CfgIo{}.read_regular_file(paths.archive);
+        return CfgArchive(std::move(schema), std::move(paths.archive), std::move(bytes));
     }
 
-    return CfgArchive(std::move(schema), Kind::legacy, std::move(paths.legacy), std::nullopt);
+    return CfgArchive(std::move(schema), std::move(paths.legacy), std::nullopt);
 }
 
 namespace {
@@ -184,15 +188,11 @@ std::string CfgArchive::startup_path_for(std::string_view legacy_path) {
 // Reconstruct the same validated source model as open(), but use archive bytes
 // obtained through the privileged file channel instead of opening the path.
 CfgArchive CfgArchive::read_archive(ArchiveSchema schema, std::string path, std::string_view bytes) {
-    auto archive = CfgTar::read(bytes);
-    CfgManifest::validate(schema, archive);
-    return CfgArchive(std::move(schema), Kind::cftar, std::move(path), std::move(archive));
+    return CfgArchive(std::move(schema), std::move(path), std::string(bytes));
 }
 
 CfgArchiveInfo CfgArchive::inspect_archive(ArchiveSchema schema, std::string_view bytes) {
-    auto archive = CfgTar::read(bytes);
-    CfgManifest::validate(schema, archive);
-    return CfgArchive(std::move(schema), Kind::cftar, {}, std::move(archive)).info();
+    return read_archive(std::move(schema), {}, bytes).info();
 }
 
 CfgArchive::Kind CfgArchive::kind() const noexcept {
@@ -214,7 +214,7 @@ CfgArchiveInfo CfgArchive::info() const {
     if (!result.native) return result;
 
     result.format_version = schema_.version;
-    if(const auto hash = sx::cftar::crypto::sha256(archive().write())) {
+    if(const auto hash = sx::cftar::crypto::sha256(payload_)) {
         result.content_hash = "sha256:" + *hash;
     }
     result.entries.reserve(archive().entries().size());
@@ -308,7 +308,7 @@ CfgSaveData CfgArchive::prepare_save(std::string main_config,
     }
 
     CfgManifest::validate(schema_, updated);
-    return {updated.write(), archive().write()};
+    return {updated.write(), payload_};
 }
 
 CfgSaveData CfgArchive::prepare_resource(
@@ -331,7 +331,7 @@ CfgSaveData CfgArchive::prepare_resource(
     }
 
     CfgManifest::validate(schema_, updated);
-    return {updated.write(), archive().write()};
+    return {updated.write(), payload_};
 }
 
 // Advance the cached archive only after its prepared payload has reached disk.
@@ -344,6 +344,7 @@ void CfgArchive::accept_saved_main(std::string main_config) {
     auto updated = archive();
     updated.replace(schema_.main_config, std::move(main_config));
     CfgManifest::validate(schema_, updated);
+    payload_ = updated.write();
     archive_ = std::move(updated);
 }
 
@@ -351,13 +352,15 @@ void CfgArchive::accept_saved_archive(std::string_view bytes) {
     if(!is_cftar()) fail("legacy configuration cannot adopt a CfgTar archive");
     auto updated = CfgTar::read(bytes);
     CfgManifest::validate(schema_, updated);
+    payload_ = std::string(bytes);
     archive_ = std::move(updated);
 }
 
-// Serialize the currently accepted native source byte-for-byte deterministically.
+// Return the accepted bytes without reopening a possibly replaced file.
 // archive() supplies the format check and rejects this operation for legacy.
 std::string CfgArchive::archive_payload() const {
-    return archive().write();
+    archive();
+    return payload_;
 }
 
 } // namespace sx::cfg

@@ -185,13 +185,16 @@ public:
 private:
     // Construction stays private to prevent unvalidated CfgTar archives from
     // being assembled by callers.
-    CfgArchive(ArchiveSchema schema, Kind kind, std::string path, std::optional<CfgTar> archive);
+    CfgArchive(ArchiveSchema schema, std::string path, std::optional<std::string> payload);
 
     // The optional archive is populated exactly when kind_ is cftar.
     ArchiveSchema schema_;
     Kind kind_;
     std::string path_;
     std::optional<CfgTar> archive_;
+    // Repacking can change member order, metadata and padding. Backups and
+    // optimistic concurrency checks must use the exact accepted generation.
+    std::string payload_;
 };
 
 } // namespace sx::cfg

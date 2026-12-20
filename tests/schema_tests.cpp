@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <detail/crypto.hpp>
 #include <service/cfgapi/cfg_archive.hpp>
 #include <service/cfgapi/cfg_archive_session.hpp>
 #include <service/cfgapi/cfg_exposure.hpp>
@@ -135,6 +136,52 @@ TEST(ArchiveSchema, ContentValidatorRunsAfterStructuralValidation) {
     archive.add("forbidden", "data");
     EXPECT_THROW(CfgManifest::validate(schema, archive), CfgTarError);
     EXPECT_EQ(calls, 2u);
+}
+
+TEST_F(SchemaTest, PreserveMemberOrderForBackupsAndRejectConcurrentRepacking) {
+    const auto canonical = app_archive().write();
+    // The first two small files each occupy one header and one data block.
+    constexpr std::size_t member = 2 * 512;
+    const auto reordered = canonical.substr(member, member) + canonical.substr(0, member)
+                         + canonical.substr(2 * member);
+    ASSERT_NE(reordered, canonical);
+    ASSERT_EQ(CfgTar::read(reordered).write(), canonical);
+    std::ofstream(file, std::ios::binary) << reordered;
+
+    auto source = CfgArchive::open(app_schema(), {file, {}});
+    auto explicit_source = CfgArchive::open(app_schema(), {{}, {}, std::nullopt, file});
+    auto session = CfgArchiveSession::open(app_schema(), file);
+    session.put("logging.cfg", "debug");
+
+    // Another writer publishes identical files in a different byte generation.
+    std::ofstream(file, std::ios::binary) << canonical;
+    EXPECT_TRUE(source.archive_payload() == reordered);
+    EXPECT_TRUE(explicit_source.archive_payload() == reordered);
+    const auto digest = sx::cftar::crypto::sha256(reordered);
+    ASSERT_TRUE(digest);
+    EXPECT_EQ(source.info().content_hash, "sha256:" + *digest);
+    EXPECT_EQ(CfgArchive::inspect_archive(app_schema(), reordered).content_hash, source.info().content_hash);
+    EXPECT_TRUE(source.prepare_save("new").previous == reordered);
+    EXPECT_TRUE(source.prepare_resource("logging.cfg", "debug").previous == reordered);
+    EXPECT_THROW(session.save(), CfgTarError);
+    EXPECT_TRUE(CfgArchive::open(app_schema(), {file, {}}).archive_payload() == canonical);
+}
+
+TEST_F(SchemaTest, ReloadTracksExactPaddingUntilSuccessfulAdoption) {
+    const auto padded = app_archive().write() + std::string(10240, '\0');
+    auto source = CfgArchive::read_archive(app_schema(), file, padded);
+    auto saved = source.prepare_save("updated");
+    EXPECT_TRUE(saved.previous == padded);
+    EXPECT_THROW(source.accept_saved_archive("broken"), CfgTarError);
+    EXPECT_TRUE(source.archive_payload() == padded);
+
+    const auto published = saved.replacement + std::string(512, '\0');
+    source.accept_saved_archive(published);
+    EXPECT_EQ(source.main_config(), "updated");
+    EXPECT_TRUE(source.prepare_resource("logging.cfg", "debug").previous == published);
+    auto next = source.prepare_save("next");
+    source.accept_saved_main("next");
+    EXPECT_TRUE(source.archive_payload() == next.replacement);
 }
 
 TEST_F(SchemaTest, ArchiveOperationsUseAnOwnedSchemaAndKeepFailedAdoptionAtomic) {

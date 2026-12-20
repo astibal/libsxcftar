@@ -1,10 +1,48 @@
 #include "cfg_io.hpp"
 
+#include "cfg_tar.hpp"
+
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
 
 namespace sx::cfg {
+
+std::string CfgIo::read_regular_file(const std::string& path) const {
+    const int fd = open_read(path);
+    if(fd < 0) {
+        throw CfgTarError("cannot open " + path + ": " + std::strerror(errno));
+    }
+
+    struct stat metadata {};
+    if(inspect_open(fd, &metadata) != 0 || !S_ISREG(metadata.st_mode) || metadata.st_size < 0) {
+        close(fd);
+        throw CfgTarError("CFtar input is not a regular file: " + path);
+    }
+    if(static_cast<std::uint64_t>(metadata.st_size) > 256ULL * 1024ULL * 1024ULL) {
+        close(fd);
+        throw CfgTarError("CFtar input exceeds the archive size limit: " + path);
+    }
+
+    std::string result(static_cast<std::size_t>(metadata.st_size), '\0');
+    std::size_t offset = 0;
+    while(offset < result.size()) {
+        const auto count = read(fd, result.data() + offset, result.size() - offset);
+        if(count < 0 && errno == EINTR) continue;
+        if(count <= 0) {
+            close(fd);
+            throw CfgTarError("cannot read complete file " + path);
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    if(close(fd) != 0) {
+        throw CfgTarError("cannot close " + path + ": " + std::strerror(errno));
+    }
+    return result;
+}
 
 int CfgIo::open_read(const std::string& path) const {
     return ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);

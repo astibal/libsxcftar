@@ -15,6 +15,9 @@ class CfgIo {
 public:
     virtual ~CfgIo() = default;
 
+    // Read one bounded archive snapshot through a single descriptor.
+    std::string read_regular_file(const std::string& path) const;
+
     // Open one existing archive for a read-only, symlink-safe read.
     virtual int open_read(const std::string& path) const;
     // Open or create the stable sidecar file used to serialize publishers.

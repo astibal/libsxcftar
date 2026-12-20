@@ -14,39 +14,6 @@
 namespace sx::cfg {
 namespace {
 
-std::string read_regular_file(const CfgIo& io, const std::string& path) {
-    const int fd = io.open_read(path);
-    if(fd < 0) {
-        throw CfgTarError("cannot open " + path + ": " + std::strerror(errno));
-    }
-
-    struct stat metadata {};
-    if(io.inspect_open(fd, &metadata) != 0 || !S_ISREG(metadata.st_mode) || metadata.st_size < 0) {
-        io.close(fd);
-        throw CfgTarError("CFtar input is not a regular file: " + path);
-    }
-    if(static_cast<std::uint64_t>(metadata.st_size) > 256ULL * 1024ULL * 1024ULL) {
-        io.close(fd);
-        throw CfgTarError("CFtar input exceeds the archive size limit: " + path);
-    }
-
-    std::string result(static_cast<std::size_t>(metadata.st_size), '\0');
-    std::size_t offset = 0;
-    while(offset < result.size()) {
-        const auto count = io.read(fd, result.data() + offset, result.size() - offset);
-        if(count < 0 && errno == EINTR) continue;
-        if(count <= 0) {
-            io.close(fd);
-            throw CfgTarError("cannot read complete file " + path);
-        }
-        offset += static_cast<std::size_t>(count);
-    }
-    if(io.close(fd) != 0) {
-        throw CfgTarError("cannot close " + path + ": " + std::strerror(errno));
-    }
-    return result;
-}
-
 void write_all(const CfgIo& io, int fd, std::string_view bytes, const std::string& path) {
     while(!bytes.empty()) {
         const auto count = io.write(fd, bytes.data(), bytes.size());
@@ -156,7 +123,7 @@ CfgArchiveSession CfgArchiveSession::open(ArchiveSchema schema, std::string arch
     if(!io) throw CfgTarError("CFtar I/O provider is not available");
     // Capture bytes and hash from the same read. save() later rechecks this
     // exact generation only after it owns the inter-process lock.
-    auto payload = read_regular_file(*io, archive_path);
+    auto payload = io->read_regular_file(archive_path);
     auto archive = CfgTar::read(payload);
     CfgManifest::validate(schema, archive);
     if (schema.validate_session) schema.validate_session(archive);
@@ -242,7 +209,7 @@ void CfgArchiveSession::save() {
     validate();
     auto lock = CfgFileLock::acquire(
         archive_path_, std::chrono::seconds(5), io_);
-    const auto current_payload = read_regular_file(*io_, archive_path_);
+    const auto current_payload = io_->read_regular_file(archive_path_);
     const auto current_hash = payload_hash(current_payload);
     if(current_hash != base_hash_) {
         throw CfgTarError(
@@ -260,7 +227,7 @@ void CfgArchiveSession::save() {
     // non-cooperating administrator may replace the active archive while the
     // process still owns its advisory lock, so verify the source generation
     // again immediately before publishing the candidate.
-    const auto pre_publish_payload = read_regular_file(*io_, archive_path_);
+    const auto pre_publish_payload = io_->read_regular_file(archive_path_);
     const auto pre_publish_hash = payload_hash(pre_publish_payload);
     if(pre_publish_hash != base_hash_) {
         throw CfgTarError(
@@ -271,7 +238,7 @@ void CfgArchiveSession::save() {
     // Do not publish a generation after an external actor removed or replaced
     // its recovery copy. This check deliberately happens after the active
     // archive check so both prerequisites are adjacent to the final rename.
-    const auto recovery_payload = read_regular_file(*io_, recovery);
+    const auto recovery_payload = io_->read_regular_file(recovery);
     const auto recovery_hash = payload_hash(recovery_payload);
     if(recovery_hash != base_hash_) {
         throw CfgTarError(
